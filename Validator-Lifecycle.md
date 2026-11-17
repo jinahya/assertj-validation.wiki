@@ -1,78 +1,55 @@
 # Validator Lifecycle
 
-The assertions which *run* validation — `assertThatBean`, `assertThatProperty`, `assertThatConstructor` — extend
-`AbstractValidationAssert`, which holds exactly three things: the groups, and either a `Validator` or a
-`ValidatorFactory` supplied by the caller. Assertions on results (violations, paths, descriptors) never touch a
-validator and have no such configuration.
+Every assertion that runs validation ([[Validating Beans]], [[Validating Values]], [[Executable Validation]]) picks
+its validator in one of three ways. None of them keeps a resource past the call.
 
-## The three cases
+| Configured | What runs | Who closes what |
+|---|---|---|
+| nothing (default) | a `ValidatorFactory` built with `Validation.buildDefaultValidatorFactory()` for **this one call** | the assertion closes it before returning |
+| `usingValidator(validator)` | that validator, as-is | you own it |
+| `usingValidatorFactory(factory)` | `factory.getValidator()`, per call | you own the factory; **the assertion never closes it** |
 
-| Configured | What each validating call does | Who owns it | Closed by this library |
-| --- | --- | --- | --- |
-| `usingValidator(Validator)` | uses that validator as is | the caller | — (a validator has no `close()`) |
-| `usingValidatorFactory(ValidatorFactory)` | takes one `Validator` from the factory with `getValidator()` | the caller | **never** |
-| neither | builds a factory with `Validation.buildDefaultValidatorFactory()`, takes a validator, and closes the factory before returning | the assertion | yes, per call |
+`usingValidator` and `usingValidatorFactory` are alternatives: the last call wins, and passing `null` to either falls
+back to the default. Both are configuration, like `targetingGroups`, and apply to every following call on the same
+assertion object.
 
-In no case is a resource kept past the call.
+## The default costs a factory per call
+
+Building a factory scans the classpath and parses `META-INF/validation.xml`. That is fine for a handful of tests; a
+large suite should share one:
 
 ```java
-// caller-owned factory: one bootstrap for many assertions
+class UserTest {
+
+    static ValidatorFactory factory;
+
+    @BeforeAll static void open()  { factory = Validation.buildDefaultValidatorFactory(); }
+    @AfterAll  static void close() { factory.close(); }
+
+    @Test void valid() {
+        assertThatBean(new User("Jane", 28)).usingValidatorFactory(factory).isValid();
+    }
+}
+```
+
+or, scoped to a test:
+
+```java
 try (ValidatorFactory factory = Validation.buildDefaultValidatorFactory()) {
     assertThatBean(user).usingValidatorFactory(factory).isValid();
-    assertThatBean(other).usingValidatorFactory(factory).isNotValid();
-}   // the caller closes it, here
-
-// caller-owned validator, used while its factory is open
-try (ValidatorFactory factory = Validation.buildDefaultValidatorFactory()) {
-    final Validator validator = factory.getValidator();
-    assertThatBean(user).usingValidator(validator).isValid();
+    assertThatBean(user).usingValidator(factory.getValidator()).isValid();
 }
 ```
 
-### Ownership
+## When to pass a `Validator`
 
-* **`usingValidatorFactory`** — the assertion never calls `close()` on the factory. The tests wrap a factory in a
-  proxy whose `close()` fails the test, to pin this.
-* **`usingValidator`** — a `Validator` belongs to the factory that produced it, and the specification forbids using it
-  after that factory is closed. The assertion does not and cannot check this; keeping the factory open for as long as
-  the validator is in use is the caller's job. Hibernate Validator does not reject a validator from a closed factory,
-  so this mistake passes silently with the tested provider.
-* **neither** — the factory exists only for the duration of one validating call. Building it costs a classpath scan
-  plus a `META-INF/validation.xml` parse, once per assertion method called. A suite which minds that supplies its own
-  factory or validator.
+A validator cannot give back its factory, so `usingValidator` is the only way in for:
 
-Why `usingValidator` exists alongside `usingValidatorFactory`: a factory yields a validator, but a validator cannot
-yield its factory. A validator customized through `ValidatorFactory.usingContext()`, one injected by a framework, or a
-test double has no factory to hand over:
+* a validator customised through `factory.usingContext()` (a message interpolator, a clock provider, ...);
+* a validator injected by a framework, e.g. Spring's `LocalValidatorFactoryBean` or a CDI `@Inject Validator`;
+* a test double.
 
-```java
-// fixed: a MessageInterpolator whose interpolate(…) methods return "customized"
-try (ValidatorFactory factory = Validation.buildDefaultValidatorFactory()) {
-    final Validator validator = factory.usingContext().messageInterpolator(fixed).getValidator();
-    assertThatBean(new User(null, 0)).usingValidator(validator).isNotValid(violations ->
-            assertThat(violations).extracting(ConstraintViolation::getMessage).containsOnly("customized"));
-}
-```
+## Closed factories
 
-### Rules that follow from the code
-
-* `usingValidator` and `usingValidatorFactory` are alternatives: each clears the other, and **the last call wins**.
-* `null` for either clears it, falling back to the per-call default factory.
-* With a factory, `getValidator()` is called **once per validating call**, not at configuration time:
-  configuring takes nothing, and two `isValid()` calls take two validators.
-* All three methods, and `targetingGroups`, are `final` and return the assertion for chaining. The configuration
-  stays on the assertion object across later calls.
-
-### Objects handed out after the factory closed
-
-In the default case the factory is closed before the validating method returns, and the consumer of a consumer
-overload runs after that. So the violation set a consumer receives — and the paths, descriptors and beans reachable
-from it — were produced by a factory that is already closed by the time the consumer sees them. If a test depends on
-those objects remaining usable, supply a factory and keep it open.
-
-## Not provided
-
-There is no form that takes a `Supplier<ValidatorFactory>` and closes what it gets. AssertJ has no hook at the end of
-an assertion chain, so such a factory would be scoped to one call rather than one chain, a shared factory passed
-through a supplier would be closed by the first call, and closing would invalidate results already handed out. This
-is recorded as deliberately not done in the repository's `_TODO.md`.
+Closing a factory ends the life of every validator taken from it; the specification forbids using those afterwards.
+Do not keep a `factory.getValidator()` beyond the factory's `close()`.

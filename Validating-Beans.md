@@ -1,71 +1,76 @@
 # Validating Beans
 
-`assertThatBean(actual)` returns an `AbstractBeanAssert<?, ACTUAL>`. Each of its methods calls the validator once,
-with the groups configured at that moment, and asserts on the resulting set of violations. The assertion keeps no
-result between calls, so one assertion object can be reused, reconfigured, and asserted on again.
+`assertThatBean(Object)` returns an `AbstractBeanAssert<?, ACTUAL>`. It runs
+[`Validator.validate`](https://jakarta.ee/specifications/bean-validation/3.1/apidocs/jakarta.validation/jakarta/validation/validator#validate(T,java.lang.Class...))
+and `Validator.validateProperty` on the actual bean, and (see [[Executable Validation]]) method validation on it.
 
-`AbstractBeanAssert` extends `AbstractPropertyAssert`, so a bean can also be checked as a *value* of another bean's
-property with `isValidFor` / `isNotValidFor` — see [[Validating Values]]. Method parameter and return-value validation
-also hang off the bean assertion — see [[Executable Validation]].
+Every method below fails with an `AssertionError` when the actual bean is `null`.
 
-## Methods
-
-| Method | Jakarta Validation call | Passes when |
-| --- | --- | --- |
-| `isValid()` | `Validator.validate(actual, groups)` | the set is empty |
-| `isValid(Consumer)` | same | the set is empty |
-| `isNotValid()` | same | the set is not empty |
-| `isNotValid(Consumer)` | same | the set is not empty |
-| `hasValidProperty(String)` | `Validator.validateProperty(actual, name, groups)` | the set is empty |
-| `hasValidProperty(String, Consumer)` | same | the set is empty |
-| `doesNotHaveValidProperty(String)` | same | the set is not empty |
-
-Every one of them first asserts that `actual` is not `null`; a `null` bean fails as an `AssertionError`. A `null`
-property name or consumer is a `NullPointerException`.
+## Whole bean
 
 ```java
 assertThatBean(new User("Jane", 28)).isValid();
 assertThatBean(new User(null, 0)).isNotValid();
-
-assertThatBean(new User("Jane", 28)).hasValidProperty("name");     // passes
-assertThatBean(new User(null, 0)).hasValidProperty("age");         // passes: only "age" is validated
-assertThatBean(new User("John", -1)).hasValidProperty("age");      // fails
-assertThatBean(new User("John", -1)).doesNotHaveValidProperty("age"); // passes
 ```
 
-### `@Valid` is not followed by property validation
+| Method | Passes when |
+|---|---|
+| `isValid()` | `validate(actual, groups)` is empty |
+| `isValid(Consumer<Set<ConstraintViolation<T>>>)` | same, handing the violations to the consumer first |
+| `isNotValid()` | `validate(actual, groups)` is not empty |
+| `isNotValid(Consumer<Set<ConstraintViolation<T>>>)` | same, handing the violations to the consumer first |
 
-`hasValidProperty` and `doesNotHaveValidProperty` rely on `Validator.validateProperty`, which by specification does
-not honour `@Valid`: the constraints declared on the property itself are checked, but the object it refers to is not
-cascaded into. Use `isValid()` on the owning bean when the cascade matters. The same caveat applies to
-[[Validating Values]].
+`@Valid` cascades as the specification says: a `@Valid` field's own constraints are validated as part of the bean.
+
+## One property
+
+```java
+assertThatBean(new User(null, 0)).hasValidProperty("age");
+assertThatBean(new User(null, 0)).doesNotHaveValidProperty("name");
+```
+
+| Method | Passes when |
+|---|---|
+| `hasValidProperty(String)` | `validateProperty(actual, name, groups)` is empty |
+| `hasValidProperty(String, Consumer<...>)` | same, handing the violations to the consumer first |
+| `doesNotHaveValidProperty(String)` | `validateProperty(actual, name, groups)` is not empty |
+
+`validateProperty` does **not** follow `@Valid`, by specification: `hasValidProperty("user")` checks the constraints
+on the `user` property itself (e.g. `@NotNull`), not those inside the `User`.
+
+## The bean as a property value
+
+`AbstractBeanAssert` extends [`AbstractPropertyAssert`](Validating-Values), so a bean can also be checked as the
+value of another type's property:
+
+```java
+assertThatBean(new User("Jane", 28))
+        .isValid()
+        .isValidFor(JuniorRegistration.class, "user")
+        .isNotValidFor(SeniorRegistration.class, "user");
+```
 
 ## Groups
 
-`targetingGroups(Class<?>...)` replaces the groups of the assertion. `null` or no argument clears them, and an
-assertion with no groups validates the `Default` group. A `null` element is an `IllegalArgumentException`.
-
-The groups stay configured on the assertion object until the next call:
+`targetingGroups(Class<?>...)` sets the groups for every following call on the same assertion. With none set, the
+`Default` group is used. Each call **replaces** the groups; `targetingGroups()` with no argument, or `null`, clears
+them back to `Default`. A `null` element is an `IllegalArgumentException`.
 
 ```java
-final var assertion = assertThatBean(new User("name", 30));   // a junior: 0..59
-
-assertion.targetingGroups(Junior.class);
-assertion.isValid();                       // passes: @Max(value = 59, groups = Junior.class)
-
-assertion.targetingGroups(Senior.class);
-assertion.isNotValid();                    // passes: @Min(value = 60, groups = Senior.class)
+assertThatBean(new User("Jane", 59))
+        .isValid()
+        .targetingGroups(Junior.class).isValid()
+        .targetingGroups(Senior.class).isNotValid()
+        .targetingGroups().isValid();          // back to Default
 ```
 
-The groups also appear in the failure description, as `groups: [interface …Junior]`.
+## Getting at the violations
 
-`targetingGroups`, `usingValidator` and `usingValidatorFactory` are declared on `AbstractValidationAssert` and are
-`final`; see [[Validator Lifecycle]] for the latter two.
+Two ways, for two intents.
 
-## Consumers
-
-The overloads that take a `Consumer<? super Set<ConstraintViolation<ACTUAL>>>` pass the set of violations to it, so a
-test can inspect *why*:
+**Consumer overloads** assert validity *and* hand over the set. The consumer is called **before** the check, with an
+unmodifiable view which may be empty, so it also runs when the assertion then fails; what it throws propagates and
+the check is skipped.
 
 ```java
 assertThatBean(new User(null, 0)).isNotValid(violations ->
@@ -74,31 +79,23 @@ assertThatBean(new User(null, 0)).isNotValid(violations ->
                 .hasMessageTemplate("{jakarta.validation.constraints.NotBlank.message}"));
 ```
 
-**When the consumer runs, and what it receives, currently depends on the method.** Whether it should be an observer
-that always sees the validation output or a hook that runs only after the assertion passes, and whether it should
-always receive an unmodifiable set, is undecided and tracked in
-[#9](https://github.com/jinahya/assertj-validation/issues/9). Do not build on the differences below; they describe
-the working tree, not a contract.
-
-| Overload | Consumer runs | On a failing assertion | Set passed |
-| --- | --- | --- | --- |
-| `isValid(Consumer)` | before the emptiness check | the consumer has already seen the violations | unmodifiable view |
-| `isNotValid(Consumer)` | after the check passes | the consumer never runs | the provider's set |
-| `hasValidProperty(String, Consumer)` | after the check passes | the consumer never runs | the provider's set |
-
-`isValidFor(…, Consumer)`, inherited from `AbstractPropertyAssert`, behaves like `isValid(Consumer)`; the
-executable-validation overloads behave like `isNotValid(Consumer)`. `doesNotHaveValidProperty` has no consumer
-overload ([#12](https://github.com/jinahya/assertj-validation/issues/12)).
-
-Anything the consumer throws propagates unchanged; an `AssertionError` from an assertion made inside it fails the
-test as usual.
-
-To capture violations from an assertion that is expected to fail, the "before" overloads are the ones that see them
-today — this is how `User_ConstraintViolationAssert_Test` collects them:
+**`extractingViolations()`** asserts nothing about validity; it validates with the configured validator and groups
+and returns an assertion on the resulting set (see [[Inspecting Violations]]). The returned assertion keeps this
+assertion's description, overriding message and representation.
 
 ```java
-final var violations = new HashSet<ConstraintViolation<User>>();
-assertThatThrownBy(() -> assertThatProperty("  ").isValidFor(User.class, "name", violations::addAll))
-        .isInstanceOf(AssertionError.class);
-assertThat(violations).hasSize(1);
+assertThatBean(new User(null, -1))
+        .extractingViolations()
+        .hasSize(2)
+        .extracting(v -> v.getPropertyPath().toString())
+        .containsExactlyInAnyOrder("name", "age");
 ```
+
+The negative methods (`doesNotHaveValidProperty`, `isNotValidFor`, ...) take no consumer
+([#12](https://github.com/jinahya/assertj-validation/issues/12)); use `extractingViolations()` or the
+`isNotValid(Consumer)` overload instead.
+
+## Choosing the validator
+
+`usingValidator(Validator)` and `usingValidatorFactory(ValidatorFactory)` apply to every assertion here. See
+[[Validator Lifecycle]].

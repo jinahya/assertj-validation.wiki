@@ -1,6 +1,6 @@
-## assertj-validation
+**[[Home]]**
 
-* [[Home]]
+**Start**
 * [[Getting Started]]
 
 **Running validation**
@@ -15,11 +15,18 @@
 * [[Metadata]]
 * [[InstanceOf Factories]]
 
+**Using it**
+* [[Failure Messages]]
+* [[Soft Assertions]]
+* [[Module Path]]
+
 **Reference**
+* [[Class Hierarchy]]
 * [[Build and Profiles]]
 * [[Known Limitations]]
+* [[Migrating from 0.6]]
 
-**External**
+**Links**
 * [Repository](https://github.com/jinahya/assertj-validation)
 * [Issues](https://github.com/jinahya/assertj-validation/issues)
 * [Javadoc](https://javadoc.io/doc/io.github.jinahya/assertj-validation)
